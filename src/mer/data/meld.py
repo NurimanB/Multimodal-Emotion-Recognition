@@ -88,7 +88,9 @@ def add_context(
     df = df.copy()
 
     def fmt(row) -> str:
-        return f"{row.speaker}: {row.utterance}" if with_speaker else row.utterance
+        # Rows without a speaker (tweets, reviews in the pooled set) get no prefix.
+        has_speaker = isinstance(row.speaker, str) and row.speaker != ""
+        return f"{row.speaker}: {row.utterance}" if with_speaker and has_speaker else row.utterance
 
     df["target"] = [fmt(r) for r in df.itertuples()]
     contexts = []

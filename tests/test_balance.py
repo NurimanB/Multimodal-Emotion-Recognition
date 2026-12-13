@@ -79,3 +79,36 @@ def test_kk_sheet_resolution():
     assert stable_split("kz00001") == stable_split("kz00001")
     splits = pd.Series([stable_split(f"kz{i:05d}") for i in range(3000)]).value_counts(normalize=True)
     assert 0.75 < splits["train"] < 0.85
+
+
+def test_pooled_sampler_weights():
+    from mer.data.pooled import balanced_weights, expected_mix
+    df = frame(text=[f"t{i}" for i in range(130)],
+               emotion=["joy"] * 90 + ["fear"] * 10 + ["joy"] * 20 + ["fear"] * 10,
+               source="x", lang=["en"] * 100 + ["ru"] * 30)
+    df["label"] = df["emotion"].map({"joy": 1, "fear": 6})
+    w = balanced_weights(df, class_power=1.0, language_power=0.0)
+    mix = expected_mix(df, w)
+    assert np.allclose(mix.values, 25.0)  # 2 languages x 2 classes, all equal
+    w = balanced_weights(df, class_power=1.0, language_power=1.0)
+    mix = expected_mix(df, w)
+    assert np.isclose(mix.loc["en"].sum(), 100 * 100 / 130, atol=0.02)
+    assert np.isclose(mix.loc["en", "joy"], mix.loc["en", "fear"])
+
+
+def test_load_pooled_drops_context_rows(tmp_path):
+    from mer.data.meld import add_context
+    from mer.data.pooled import drop_context_rows, load_pooled
+    df = frame(text=["a", "b", "c", "tweet"], emotion=["joy", "joy", "fear", "anger"],
+               source=["dailydialog"] * 3 + ["carer"], lang="en",
+               dialogue_id=["d1", "d1", "d1", None], utterance_id=[0, 1, 2, None],
+               speaker=["A", "B", "A", None])
+    df["context_only"] = [True, False, False, False]
+    df.to_parquet(tmp_path / "train_full.parquet")
+    out = load_pooled(tmp_path, "train", file="train_full.parquet")
+    ctx = drop_context_rows(add_context(out, n_context=2, sep=" | "))
+    assert len(ctx) == 3
+    b = ctx[ctx["utterance"] == "b"].iloc[0]
+    assert b["context"] == "A: a" and b["target"] == "B: b"
+    tweet = ctx[ctx["utterance"] == "tweet"].iloc[0]
+    assert tweet["context"] == "" and tweet["target"] == "tweet"
