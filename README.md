@@ -64,6 +64,27 @@ pytest
 
 Any `key=value` after the config overrides that setting (see `DEFAULTS` in `src/mer/text/train.py`).
 
+## Run in Docker
+
+For a machine with an NVIDIA GPU (needs Docker and the NVIDIA container toolkit) and internet access (datasets and models are downloaded on first use).
+
+```bash
+docker build -t mer .
+D="docker run --rm --gpus all -v $PWD/data:/data -v $PWD/outputs:/outputs -v $PWD/.cache:/cache mer"
+$D gpu                                       # check that the GPU is visible
+$D prep                                      # download MELD into ./data/meld
+$D kk                                        # ./data/own/kk_labeling_pool_3000.xlsx -> kk_labeled.csv
+$D data                                      # pooled EN/RU/KK text set -> ./data/text_v2
+$D pooled smoke_pooled                       # a few minutes: checks the whole pooled pipeline
+$D pooled text_xlmr_large_pooled_balanced    # main run: whole pool, class-balanced sampling
+$D -e RUN=xlmr_s1 train text_xlmr_large seed=1 n_future=1 class_weight_power=0.5 focal_gamma=2
+$D -e RUN=qwen qwen text_qwen7b_qlora        # Qwen2.5-7B QLoRA
+$D ensemble xlmr_s1 qwen                     # average saved probabilities
+$D all                                       # prep + kk + data + pooled smoke + pooled main run
+```
+
+Results go to `./outputs/<run>/` (`results.json`: MELD dev/test scores, and for pooled runs F1 per language and source on the pooled test set); model downloads are cached in `./.cache`. Set `-e RUN=<name>` to choose the run name (default: config name). Any `key=value` after the config overrides it, the same as locally. If `./data/text_v2` was already built (e.g. on Colab), copy it there and skip `data`.
+
 ## Working together
 
 - `main` should always run. Do new work on a branch (`text-context-window`, `audio-baseline`, ...) and merge with a pull request.

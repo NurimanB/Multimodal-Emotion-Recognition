@@ -1,0 +1,14 @@
+.git
+.venv
+__pycache__
+*.pyc
+.ipynb_checkpoints
+*.egg-info
+
+# data, models and results live in mounted volumes, never in the image
+data
+outputs
+checkpoints
+results
+notebooks
+tests
