@@ -64,11 +64,11 @@ def test_balance_report():
 
 def test_kk_sheet_resolution():
     df = pd.DataFrame({
-        "id": ["a", "b", "c", "d", "e"],
-        "text": ["1", "2", "3", "4", "5"],
-        "a1": ["joy", "joy", "fear", None, None],
-        "a2": ["joy", "anger", None, None, None],
-        "agreed": [None, None, None, "disgust", None],
+        "id": ["a", "b", "c", "d", "e", "f"],
+        "text": ["1", "2", "3", "4", "5", "6"],
+        "a1": ["joy", "joy", "fear", None, None, "unclear"],
+        "a2": ["joy", "anger", None, None, None, "joy"],
+        "agreed": [None, None, None, "disgust", None, None],
     })
     res = resolve(df).set_index("id")
     assert res.loc["a", "status"] == "both" and res.loc["a", "emotion"] == "joy"
@@ -76,6 +76,7 @@ def test_kk_sheet_resolution():
     assert res.loc["c", "status"] == "single"
     assert res.loc["d", "emotion"] == "disgust"
     assert res.loc["e", "status"] == "unlabelled"
+    assert res.loc["f", "status"] == "unclear" and pd.isna(res.loc["f", "emotion"])
     assert stable_split("kz00001") == stable_split("kz00001")
     splits = pd.Series([stable_split(f"kz{i:05d}") for i in range(3000)]).value_counts(normalize=True)
     assert 0.75 < splits["train"] < 0.85

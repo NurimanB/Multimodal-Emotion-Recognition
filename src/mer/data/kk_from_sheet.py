@@ -11,7 +11,8 @@ Final label of a row:
 - otherwise, if only one annotator labelled it, that label (single=True);
   these can be left out with --two_annotators_only;
 - rows where the annotators disagree and no agreed label is given are left
-  out and listed in the report, so they can be discussed.
+  out and listed in the report, so they can be discussed;
+- rows that an annotator marked "unclear" are left out.
 
 Split: fixed by the row id (hash), about 80/10/10, so a row never changes split
 when more batches are added.
@@ -44,6 +45,7 @@ ALIASES = {
     "surprised": "surprise", "neutrality": "neutral", "none": "neutral",
 }
 RARE_FIRST = ["fear", "disgust", "surprise", "sadness", "anger"]
+SKIP = {"unclear", "skip", "other", "?", "mixed"}  # annotator could not decide
 
 
 def norm_label(value) -> str | None:
@@ -51,6 +53,8 @@ def norm_label(value) -> str | None:
         return None
     v = str(value).strip().lower()
     v = ALIASES.get(v, v)
+    if v in SKIP:
+        return "unclear"
     return v if v in EMOTIONS else "invalid:" + v
 
 
@@ -73,7 +77,9 @@ def resolve(df: pd.DataFrame) -> pd.DataFrame:
     def pick(r):
         agreed, a1, a2 = (r[c] if pd.notna(r[c]) else None for c in ["agreed", "a1", "a2"])
         if agreed:
-            return agreed, "agreed"
+            return (None, "unclear") if agreed == "unclear" else (agreed, "agreed")
+        if "unclear" in (a1, a2):
+            return None, "unclear"
         if a1 and a2:
             return (a1, "both") if a1 == a2 else (None, "disagree")
         if a1 or a2:
@@ -98,8 +104,7 @@ def cohen_kappa(a: pd.Series, b: pd.Series) -> float | None:
 def report(res: pd.DataFrame, meta: pd.DataFrame | None) -> str:
     lab = res[res["emotion"].notna()]
     both = res[res["a1"].notna() & res["a2"].notna()
-               & ~res["a1"].str.startswith("invalid:", na=False)
-               & ~res["a2"].str.startswith("invalid:", na=False)]
+               & res["a1"].isin(EMOTIONS) & res["a2"].isin(EMOTIONS)]
     counts = lab["emotion"].value_counts().reindex(EMOTIONS, fill_value=0)
     lines = ["# Kazakh labels", "",
              f"Rows in sheet: {len(res)}; labelled and usable: {len(lab)}.", "",
