@@ -14,6 +14,8 @@ KBTU diploma project (6B06103 Mathematical and Computer Modeling): emotion recog
 
 `python -m mer.data.build_text --config configs/data_text_v1.yaml` downloads the real text emotion corpora, maps every label to the 7 MELD emotions and writes `data/text_v1/{train,dev,test}.parquet` with `stats.md` (counts per source, language and class, and removed rows). On Colab use `notebooks/colab_build_text_data.ipynb`.
 
+`configs/data_text_v2.yaml` adds more real human-labelled sources for the rare classes (SemEval-2018 E-c, ISEAR, XED, EmpatheticDialogues), our Kazakh labels (`python -m mer.data.kk_from_sheet` turns the labelling workbook into `kk_labeled.csv`) and balances train per language: each class is cut to at most `max_ratio` x the rarest class of that language (never below `min_cap`), keeping MELD, then human labels, before projected and hashtag labels. Only rows are removed, nothing is copied or generated; dev and test are unchanged and `train_full.parquet` keeps the unbalanced set. Rows with `context_only=True` are earlier dialogue turns kept as context and must not be used as training examples.
+
 | source | lang | labels | notes |
 |---|---|---|---|
 | MELD | en | 7, same classes | never changed (benchmark) |
@@ -22,7 +24,12 @@ KBTU diploma project (6B06103 Mathematical and Computer Modeling): emotion recog
 | GoEmotions | en | 27 + neutral | official Ekman grouping, single-label rows only |
 | BRIGHTER (SemEval-2025 T11) | en, ru | 6 binary | no emotion = neutral, single-label only |
 | CARER | en | 6 | labels from hashtags (`weak=True`), love = joy |
+| SemEval-2018 E-c | en | 11 binary | love/optimism = joy, pessimism = sadness; v2 |
+| ISEAR | en | 7 | situations; shame/guilt dropped; v2 |
+| XED | en | Plutchik 8 + neutral | subtitles; anticipation/trust dropped; v2 |
+| EmpatheticDialogues | en | 32 | the speaker's situation text; only clear emotions kept; v2 |
 | CEDR | ru | 5 + no emotion | no emotion = neutral |
+| XED (projected) | ru | Plutchik 8 | human Russian subtitles, labels from the aligned English line (`projected=True`); v2 |
 | own Kazakh set | kk | 7 | hand-labelled, see `docs/annotation_guide_kk.md` |
 
 Machine-translated and LLM-generated corpora are not used. IEMOCAP transcripts can be added from a local CSV (`iemocap_csv=...`) once the licence is signed.
@@ -56,6 +63,27 @@ pytest
 ```
 
 Any `key=value` after the config overrides that setting (see `DEFAULTS` in `src/mer/text/train.py`).
+
+## Run in Docker
+
+For a machine with an NVIDIA GPU (needs Docker and the NVIDIA container toolkit) and internet access (datasets and models are downloaded on first use).
+
+```bash
+docker build -t mer .
+D="docker run --rm --gpus all -v $PWD/data:/data -v $PWD/outputs:/outputs -v $PWD/.cache:/cache mer"
+$D gpu                                       # check that the GPU is visible
+$D prep                                      # download MELD into ./data/meld
+$D kk                                        # ./data/own/kk_labeling_pool_3000.xlsx -> kk_labeled.csv
+$D data                                      # pooled EN/RU/KK text set -> ./data/text_v2
+$D pooled smoke_pooled                       # a few minutes: checks the whole pooled pipeline
+$D pooled text_xlmr_large_pooled_balanced    # main run: whole pool, class-balanced sampling
+$D -e RUN=xlmr_s1 train text_xlmr_large seed=1 n_future=1 class_weight_power=0.5 focal_gamma=2
+$D -e RUN=qwen qwen text_qwen7b_qlora        # Qwen2.5-7B QLoRA
+$D ensemble xlmr_s1 qwen                     # average saved probabilities
+$D all                                       # prep + kk + data + pooled smoke + pooled main run
+```
+
+Results go to `./outputs/<run>/` (`results.json`: MELD dev/test scores, and for pooled runs F1 per language and source on the pooled test set); model downloads are cached in `./.cache`. Set `-e RUN=<name>` to choose the run name (default: config name). Any `key=value` after the config overrides it, the same as locally. If `./data/text_v2` was already built (e.g. on Colab), copy it there and skip `data`.
 
 ## Working together
 

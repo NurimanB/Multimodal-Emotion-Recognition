@@ -1,0 +1,18 @@
+# Pooled text emotion dataset, version 2: v1 plus more real human-labelled
+# sources for the rare classes (disgust, fear, surprise), the BRIGHTER English
+# fix, our Kazakh labels, and per-language balancing of train. Build with:
+#   python -m mer.data.build_text --config configs/data_text_v2.yaml kk_csv=<kk_labeled.csv>
+# Without Kazakh labels yet, drop kk_annotated from sources.
+# Order matters for duplicates: an earlier source keeps a shared text.
+sources: [meld, emorynlp, dailydialog, goemotions, brighter_eng, semeval18_ec, isear, xed_en,
+          empathetic, carer, cedr, brighter_rus, xed_ru, kk_annotated]
+cache_dir: data/raw
+out_dir: data/text_v2
+min_words_dedup: 4
+include_weak: true
+include_projected: true
+balance: true
+max_ratio: 2.0
+min_cap: 1000
+context_turns: 3
+skip_failed: true

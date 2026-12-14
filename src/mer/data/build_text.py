@@ -19,6 +19,17 @@ Rules:
   train, a text that appears with different emotions is dropped entirely.
   Short texts ("Okay.", "What?") are left alone: in dialogues they are
   separate examples, not leaks.
+- Balancing (balance: true) only touches train, never dev or test. Inside
+  each language every class is cut to at most cap rows, where
+  cap = max(max_ratio * rarest class of that language, min_cap). MELD train
+  rows are always kept. When a class has too many rows, rows with human labels
+  are kept before projected ones, and those before weak hashtag ones; inside
+  a group the choice is random (fixed seed). Nothing is copied or generated:
+  balancing only removes rows. The full train set is written as well
+  (train_full.parquet).
+- When a dialogue row is kept, its previous context_turns rows are kept too,
+  marked context_only=True, so the model still sees the same context. Those
+  rows must not be used as training examples.
 """
 from __future__ import annotations
 
@@ -37,7 +48,7 @@ from mer.data.text_sources import LOADERS, LOCAL_SOURCES
 
 DEFAULTS = {
     "sources": ["meld", "emorynlp", "dailydialog", "goemotions", "brighter_eng", "carer",
-                "cedr", "brighter_rus"],
+                "cedr", "brighter_rus"],  # v2 adds more, see configs/data_text_v2.yaml
     "cache_dir": "data/raw",
     "out_dir": "data/text_v1",
     "seed": 42,
@@ -46,6 +57,11 @@ DEFAULTS = {
     "min_words_dedup": 4,
     "max_chars": 1000,
     "include_weak": True,  # CARER (hashtag labels); kept, but flagged weak=True
+    "include_projected": True,  # XED ru (labels projected from aligned English lines)
+    "balance": False,  # cut majority classes of train, per language (see module doc)
+    "max_ratio": 2.0,  # largest class <= max_ratio x rarest class, per language
+    "min_cap": 1000,  # but never cut a class below this many rows
+    "context_turns": 3,  # previous turns kept for kept dialogue rows
     "limit_per_source": None,  # pilot: at most N train rows per source (dev/test: N // 5)
     "skip_failed": False,  # continue if one source fails to download
     "write_csv": False,
@@ -156,6 +172,69 @@ def dedupe(df: pd.DataFrame, source_order: list[str], min_words: int,
     return df.drop(columns=drop_cols), pd.concat(removed).drop(columns=drop_cols)
 
 
+def label_quality(df: pd.DataFrame) -> pd.Series:
+    """0 = human label, 1 = projected label, 2 = weak hashtag label."""
+    return np.where(df["weak"], 2, np.where(df["projected"], 1, 0))
+
+
+def class_caps(counts: pd.DataFrame, max_ratio: float, min_cap: int) -> pd.Series:
+    """Per-language cap from a (lang x emotion) count table."""
+    rarest = counts.where(counts > 0).min(axis=1).fillna(0)
+    return np.maximum(rarest * max_ratio, min_cap).astype(int)
+
+
+def balance_train(train: pd.DataFrame, max_ratio: float, min_cap: int, context_turns: int,
+                  seed: int, protected: tuple[str, ...] = ("meld",)) -> pd.DataFrame:
+    """Undersample majority classes of train per language. Returns the kept rows
+    with a context_only column (True = kept only as context for a kept row)."""
+    rng = np.random.default_rng(seed)
+    train = train.copy()
+    counts = pd.crosstab(train["lang"], train["emotion"])
+    caps = class_caps(counts, max_ratio, min_cap)
+    order = pd.Series(rng.random(len(train)), index=train.index)
+    train["_prio"] = np.where(train["source"].isin(protected), -1, label_quality(train))
+    train = train.assign(_r=order).sort_values(["_prio", "_r"])
+    rank = train.groupby(["lang", "emotion"]).cumcount()
+    keep = (rank < train["lang"].map(caps)) | (train["_prio"] == -1)
+    kept = train[keep]
+
+    # Previous turns of kept dialogue rows stay as context.
+    train["context_only"] = False
+    in_dialog = train["dialogue_id"].notna() & train["utterance_id"].notna()
+    need = set()
+    if context_turns > 0:
+        for did, uid in kept.loc[in_dialog[keep], ["dialogue_id", "utterance_id"]].itertuples(index=False):
+            for k in range(1, context_turns + 1):
+                need.add((did, int(uid) - k))
+    keys = list(zip(train["dialogue_id"], train["utterance_id"].map(
+        lambda u: int(u) if pd.notna(u) else -1)))
+    is_ctx = pd.Series([k in need for k in keys], index=train.index) & ~keep & in_dialog
+    train.loc[is_ctx, "context_only"] = True
+    out = train[keep | is_ctx].drop(columns=["_prio", "_r"])
+    return out.sort_index()
+
+
+def balance_report(df: pd.DataFrame) -> pd.DataFrame:
+    """Per language: rows, largest/rarest class ratio, normalised entropy (1 = equal),
+    Jensen-Shannon distance to the pooled class distribution (0 = same shape)."""
+    t = pd.crosstab(df["lang"], df["emotion"]).reindex(columns=EMOTIONS, fill_value=0)
+    p = t.div(t.sum(axis=1), axis=0)
+    pooled = t.sum() / t.values.sum()
+    rows = {}
+    for lang, row in p.iterrows():
+        nz = row[row > 0]
+        m = 0.5 * (row + pooled)
+        kl = lambda a, b: float((a[a > 0] * np.log2(a[a > 0] / b[a > 0])).sum())
+        rows[lang] = {
+            "rows": int(t.loc[lang].sum()),
+            "classes_present": int((t.loc[lang] > 0).sum()),
+            "max_min_ratio": round(t.loc[lang].max() / max(t.loc[lang].min(), 1), 1),
+            "norm_entropy": round(float(-(nz * np.log(nz)).sum() / np.log(len(EMOTIONS))), 3),
+            "js_to_pooled": round(float(np.sqrt(0.5 * kl(row, m) + 0.5 * kl(pooled, m))), 3),
+        }
+    return pd.DataFrame(rows).T
+
+
 def build(cfg: dict) -> dict:
     cache = Path(cfg["cache_dir"])
     out = Path(cfg["out_dir"])
@@ -178,6 +257,8 @@ def build(cfg: dict) -> dict:
             continue
         if df["weak"].any() and not cfg["include_weak"]:
             continue
+        if df["projected"].any() and not cfg["include_projected"]:
+            continue
         df["text"] = df["text"].map(clean_text)
         bad = df["emotion"].isna() | (df["text"] == "") | (df["text"].str.len() > cfg["max_chars"])
         dropped.append(df[bad].assign(reason=np.where(df.loc[bad, "emotion"].isna(), "unmapped_label",
@@ -197,6 +278,13 @@ def build(cfg: dict) -> dict:
     dropped.append(removed)
     dropped = pd.concat(dropped, ignore_index=True)
     data["label"] = data["emotion"].map(LABEL2ID).astype(int)
+    data["context_only"] = False
+
+    full_train = data[data["split"] == "train"]
+    if cfg["balance"]:
+        full_train.reset_index(drop=True).to_parquet(out / "train_full.parquet", index=False)
+        bal = balance_train(full_train, cfg["max_ratio"], cfg["min_cap"], cfg["context_turns"], seed)
+        data = pd.concat([bal, data[data["split"] != "train"]])
 
     for split in SPLITS:
         part = data[data["split"] == split].reset_index(drop=True)
@@ -204,9 +292,9 @@ def build(cfg: dict) -> dict:
         if cfg["write_csv"]:
             part.to_csv(out / f"{split}.csv", index=False)
 
-    stats = make_stats(data, dropped, failed, cfg)
+    stats = make_stats(data, dropped, failed, cfg, full_train)
     (out / "stats.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False))
-    (out / "stats.md").write_text(stats_markdown(data, dropped, failed))
+    (out / "stats.md").write_text(stats_markdown(data, dropped, failed, full_train, cfg))
     print((out / "stats.md").read_text())
     return stats
 
@@ -217,34 +305,61 @@ def _table(df: pd.DataFrame, index: str) -> pd.DataFrame:
     return t
 
 
-def make_stats(data, dropped, failed, cfg) -> dict:
+def make_stats(data, dropped, failed, cfg, full_train) -> dict:
+    n_ctx = int(data["context_only"].sum())
+    data = data[~data["context_only"]]
     meld_train = int(((data["source"] == "meld") & (data["split"] == "train")).sum())
     train = data[data["split"] == "train"]
+    by_lang = {s: _table(data[data["split"] == s], "lang").to_dict(orient="index") for s in SPLITS}
     return {
         "config": cfg,
         "rows": {s: int((data["split"] == s).sum()) for s in SPLITS},
         "train_vs_meld_train": round(len(train) / meld_train, 1) if meld_train else None,
         "by_source_split": pd.crosstab(data["source"], data["split"]).to_dict(),
-        "train_by_lang_class": _table(train, "lang").to_dict(orient="index"),
+        "by_split_lang_class": by_lang,
+        "train_full_by_lang_class": _table(full_train, "lang").to_dict(orient="index"),
+        "balance_train": balance_report(train).to_dict(orient="index"),
+        "balance_train_full": balance_report(full_train).to_dict(orient="index"),
+        "context_only_rows": n_ctx,
         "train_by_source_class": _table(train, "source").to_dict(orient="index"),
         "weak_train_rows": int(train["weak"].sum()),
+        "projected_train_rows": int(train["projected"].sum()),
         "dropped": dropped.groupby(["source", "reason"]).size().unstack(fill_value=0).to_dict(orient="index"),
         "failed_sources": failed,
     }
 
 
-def stats_markdown(data, dropped, failed) -> str:
+def stats_markdown(data, dropped, failed, full_train, cfg) -> str:
+    n_ctx = int(data["context_only"].sum())
+    data = data[~data["context_only"]]
     train = data[data["split"] == "train"]
     meld_train = ((data["source"] == "meld") & (data["split"] == "train")).sum()
     lines = ["# Pooled text dataset", ""]
     if meld_train:
         lines += [f"Train rows: {len(train):,} = {len(train) / meld_train:.1f}x MELD train "
-                  f"({train['weak'].sum():,} with weak hashtag labels).", ""]
+                  f"({train['weak'].sum():,} with weak hashtag labels, "
+                  f"{train['projected'].sum():,} with projected labels).", ""]
+    if cfg["balance"]:
+        lines += [f"Balanced train: per language each class capped at "
+                  f"max({cfg['max_ratio']} x rarest class, {cfg['min_cap']}); "
+                  f"{len(full_train):,} rows before, {len(train):,} after, plus {n_ctx:,} "
+                  f"context-only dialogue rows. Dev and test are not changed.", ""]
     lines += ["## Rows per source and split", "",
               pd.crosstab(data["source"], data["split"], margins=True).reindex(
                   columns=SPLITS + ["All"]).to_markdown(), "",
               "## Train rows per language and class", "", _table(train, "lang").to_markdown(), "",
-              "## Train rows per source and class", "", _table(train, "source").to_markdown(), "",
+              "## Class balance per language (train)", "",
+              "max_min_ratio = largest / rarest class; norm_entropy = 1 means all 7 classes "
+              "equal; js_to_pooled = 0 means the same class shape as the pooled set.", "",
+              balance_report(train).to_markdown(), ""]
+    if cfg["balance"]:
+        lines += ["## Train rows per language and class before balancing", "",
+                  _table(full_train, "lang").to_markdown(), "",
+                  balance_report(full_train).to_markdown(), ""]
+    for split in ["dev", "test"]:
+        lines += [f"## {split.capitalize()} rows per language and class (not balanced)", "",
+                  _table(data[data["split"] == split], "lang").to_markdown(), ""]
+    lines += ["## Train rows per source and class", "", _table(train, "source").to_markdown(), "",
               "## Removed rows", "",
               dropped.groupby(["source", "reason"]).size().unstack(fill_value=0).to_markdown(), ""]
     if failed:

@@ -1,0 +1,25 @@
+# XLM-R-large on the whole pooled EN/RU/KK train set (train_full.parquet from
+# configs/data_text_v2.yaml) with class-balanced sampling per language.
+# Each epoch draws samples_per_epoch rows (with replacement), so an epoch costs
+# the same no matter how big the pool is. Rough cost per 120k-row epoch:
+# ~4-5 h on a Colab A100, far too long on a T4 (use smoke_pooled.yaml there). Checkpoint chosen on MELD dev, tested on
+# MELD test; per-language scores on the pooled test set go to results.json.
+model_name: FacebookAI/xlm-roberta-large
+dataset: pooled
+pooled_dir: data/text_v2
+pooled_file: train_full.parquet
+sampler: balanced
+samples_per_epoch: 120000
+sampler_class_power: 1.0
+sampler_language_power: 0.5
+weak_weight: 0.5
+class_weights: false
+output_dir: outputs/text_xlmr_large_pooled_balanced
+checkpoint_dir: checkpoints/text_xlmr_large_pooled_balanced
+n_context: 3
+max_length: 256
+epochs: 4
+lr: 1.0e-5
+batch_size: 16
+grad_accum: 1
+early_stopping_patience: 2

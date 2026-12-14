@@ -9,6 +9,10 @@ Every loader returns a DataFrame with the same columns (see COLUMNS):
   no clear counterpart (those rows are dropped by the builder).
 - weak=True marks labels that were not given by human annotators per text
   (CARER: labels come from the author's own hashtags).
+- projected=True marks labels that annotators gave to the aligned English
+  line of the same film subtitle (XED Russian). The Russian text is a real,
+  human subtitle translation and no model chose the label, but no annotator
+  read the Russian line itself.
 - dialogue sources (MELD, DailyDialog, EmoryNLP) keep dialogue_id/utterance_id
   so the previous turns can be used as context, the same way as for MELD.
 
@@ -27,7 +31,7 @@ import pandas as pd
 from mer.data.meld import EMOTIONS, download_meld, load_split
 
 COLUMNS = [
-    "text", "emotion", "lang", "source", "split", "orig_label", "weak",
+    "text", "emotion", "lang", "source", "split", "orig_label", "weak", "projected",
     "dialogue_id", "utterance_id", "speaker",
 ]
 
@@ -80,7 +84,43 @@ CARER_MAP = {"sadness": "sadness", "joy": "joy", "love": "joy", "anger": "anger"
 CEDR_NAMES = ["joy", "sadness", "surprise", "fear", "anger"]
 
 # BRIGHTER / SemEval-2025 Task 11 track A: six binary emotion columns.
+# Some languages were not annotated for every emotion (English has no disgust);
+# such a column is empty and is ignored.
 BRIGHTER_EMOTIONS = ["anger", "disgust", "fear", "joy", "sadness", "surprise"]
+
+# ISEAR (Scherer & Wallbott, 1994): people from 37 countries describing a
+# situation in which they felt one of 7 emotions. Shame and guilt are dropped.
+ISEAR_MAP = {"joy": "joy", "fear": "fear", "anger": "anger", "sadness": "sadness",
+             "disgust": "disgust", "shame": None, "guilt": None}
+
+# XED (Ohman et al., 2020): film subtitles, Plutchik's 8 emotions, ids 1..8.
+XED_NAMES = {1: "anger", 2: "anticipation", 3: "disgust", 4: "fear", 5: "joy",
+             6: "sadness", 7: "surprise", 8: "trust"}
+XED_MAP = {"anger": "anger", "disgust": "disgust", "fear": "fear", "joy": "joy",
+           "sadness": "sadness", "surprise": "surprise", "anticipation": None, "trust": None}
+
+# SemEval-2018 Task 1 E-c (Mohammad et al., 2018): tweets, 11 emotions, multi-label.
+# Love/optimism are kinds of joy and pessimism of sadness; anticipation and
+# trust have no counterpart. No emotion marked = neutral.
+SEMEVAL18_EC_MAP = {
+    "anger": "anger", "disgust": "disgust", "fear": "fear", "joy": "joy", "love": "joy",
+    "optimism": "joy", "sadness": "sadness", "pessimism": "sadness", "surprise": "surprise",
+    "anticipation": None, "trust": None,
+}
+
+# EmpatheticDialogues (Rashkin et al., 2019): the speaker picked one of 32
+# emotions and wrote the situation that caused it. Only emotions that clearly
+# belong to one of the 7 classes are kept (the rest, e.g. guilty, nostalgic,
+# jealous, trusting, are dropped).
+EMPATHETIC_MAP = {
+    "afraid": "fear", "terrified": "fear", "anxious": "fear", "apprehensive": "fear",
+    "disgusted": "disgust",
+    "surprised": "surprise",
+    "angry": "anger", "furious": "anger", "annoyed": "anger",
+    "sad": "sadness", "devastated": "sadness", "lonely": "sadness", "disappointed": "sadness",
+    "joyful": "joy", "excited": "joy", "content": "joy", "proud": "joy", "grateful": "joy",
+}
+EMPATHETIC_URL = "https://dl.fbaipublicfiles.com/parlai/empatheticdialogues/empatheticdialogues.tar.gz"
 
 # IEMOCAP transcripts (licensed; only read from a local file the user provides).
 # Frustration and "other" have no counterpart and are dropped.
@@ -123,6 +163,7 @@ def _frame(rows: list[dict] | pd.DataFrame, **const) -> pd.DataFrame:
         if col not in df:
             df[col] = None
     df["weak"] = df["weak"].fillna(False).astype(bool)
+    df["projected"] = df["projected"].fillna(False).astype(bool)
     return df[COLUMNS]
 
 
@@ -215,8 +256,10 @@ def _load_brighter(cache: Path, config: str, lang: str) -> pd.DataFrame:
     parts = []
     for split in ["train", "dev", "test"]:
         df = _hf_parquet(cache, "brighter-dataset/BRIGHTER-emotion-categories", config, split)
-        df = df.dropna(subset=BRIGHTER_EMOTIONS)
-        on = [[e for e in BRIGHTER_EMOTIONS if int(r[e]) > 0] for _, r in df.iterrows()]
+        # Use only the emotions annotated for this language (English has no disgust).
+        cols = [e for e in BRIGHTER_EMOTIONS if e in df and df[e].notna().any()]
+        df = df.dropna(subset=cols)
+        on = [[e for e in cols if int(r[e]) > 0] for _, r in df.iterrows()]
         parts.append(_frame({
             "text": df["text"].values,
             "orig_label": [",".join(x) or "none" for x in on],
@@ -228,6 +271,95 @@ def _load_brighter(cache: Path, config: str, lang: str) -> pd.DataFrame:
 
 def load_brighter_eng(cache: Path) -> pd.DataFrame:
     return _load_brighter(cache, "eng", "en")
+
+
+def load_isear(cache: Path) -> pd.DataFrame:
+    """ISEAR situation descriptions (free for research use; copy kept in
+    sinmaniphel/py_isear_dataset). No split: the builder makes one."""
+    url = "https://raw.githubusercontent.com/sinmaniphel/py_isear_dataset/master/isear.csv"
+    path = _download(url, cache / "isear" / "isear.csv")
+    df = pd.read_csv(path, sep="|", usecols=["Field1", "SIT"], dtype=str,
+                     keep_default_na=False, on_bad_lines="skip")
+    text = df["SIT"].str.replace("\xe1", " ", regex=False)
+    # A few answers are placeholders such as "[ No response.]" or "NO RESPONSE."
+    empty = text.str.lower().str.contains(r"no response|^\W*$|^\[.*\]$", regex=True)
+    df, text = df[~empty], text[~empty]
+    return _frame({
+        "text": text.values, "orig_label": df["Field1"].values,
+        "emotion": df["Field1"].map(ISEAR_MAP).values,
+    }, lang="en", source="isear", split="train")
+
+
+def _read_xed(path: Path) -> tuple[list[str], list[list[str]]]:
+    texts, labels = [], []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        ids = [int(x) for x in parts[1].replace(" ", "").split(",") if x.isdigit()]
+        texts.append(parts[0])
+        labels.append([XED_NAMES[i] for i in ids if i in XED_NAMES])
+    return texts, labels
+
+
+XED_RAW = "https://raw.githubusercontent.com/Helsinki-NLP/XED/master"
+
+
+def load_xed_en(cache: Path) -> pd.DataFrame:
+    """XED English: subtitle lines labelled by annotators (CC BY 4.0), plus the
+    lines they marked neutral. No split: the builder makes one."""
+    path = _download(f"{XED_RAW}/AnnotatedData/en-annotated.tsv", cache / "xed" / "en-annotated.tsv")
+    texts, labels = _read_xed(path)
+    emo = pd.DataFrame({
+        "text": texts, "orig_label": [",".join(x) for x in labels],
+        "emotion": [_single({XED_MAP[x] for x in lab}) for lab in labels],
+    })
+    path = _download(f"{XED_RAW}/AnnotatedData/neu_en.txt", cache / "xed" / "neu_en.txt")
+    neutral = [p[1] for p in (line.split("\t") for line in
+                              path.read_text(encoding="utf-8").splitlines()) if len(p) == 2]
+    neu = pd.DataFrame({"text": neutral, "orig_label": "neutral", "emotion": "neutral"})
+    return _frame(pd.concat([emo, neu], ignore_index=True), lang="en", source="xed_en",
+                  split="train")
+
+
+def load_semeval18_ec(cache: Path) -> pd.DataFrame:
+    """SemEval-2018 Task 1, subtask E-c, English tweets (research use)."""
+    parts = []
+    for split, hf_split in [("train", "train"), ("dev", "validation"), ("test", "test")]:
+        df = _hf_parquet(cache, "SemEvalWorkshop/sem_eval_2018_task_1", "subtask5.english", hf_split)
+        cols = [c for c in SEMEVAL18_EC_MAP if c in df]
+        on = [[c for c in cols if bool(r[c])] for _, r in df.iterrows()]
+        parts.append(_frame({
+            "text": df["Tweet"].values,
+            "orig_label": [",".join(x) or "none" for x in on],
+            "emotion": [_single({SEMEVAL18_EC_MAP[c] for c in x}) if x else "neutral" for x in on],
+        }, lang="en", source="semeval18_ec", split=split))
+    return pd.concat(parts, ignore_index=True)
+
+
+def load_empathetic(cache: Path) -> pd.DataFrame:
+    """EmpatheticDialogues (CC BY-NC 4.0): one row per conversation, the
+    situation ("prompt") its speaker wrote, labelled with the emotion the
+    speaker chose. Utterances are not used: the label belongs to the situation."""
+    import tarfile
+    archive = _download(EMPATHETIC_URL, cache / "empathetic" / "empatheticdialogues.tar.gz")
+    parts = []
+    with tarfile.open(archive) as tar:
+        for split, name in [("train", "train"), ("dev", "valid"), ("test", "test")]:
+            member = tar.extractfile(f"empatheticdialogues/{name}.csv")
+            rows = []
+            for i, line in enumerate(member.read().decode("utf-8").splitlines()):
+                cols = line.split(",")
+                if i == 0 or len(cols) < 8:
+                    continue
+                rows.append({"conv_id": cols[0], "label": cols[2],
+                             "text": cols[3].replace("_comma_", ",")})
+            df = pd.DataFrame(rows).drop_duplicates("conv_id")
+            parts.append(_frame({
+                "text": df["text"].values, "orig_label": df["label"].values,
+                "emotion": df["label"].map(EMPATHETIC_MAP).values,
+            }, lang="en", source="empathetic", split=split))
+    return pd.concat(parts, ignore_index=True)
 
 
 def load_iemocap(cache: Path, path: str | None = None) -> pd.DataFrame:
@@ -263,6 +395,17 @@ def load_brighter_rus(cache: Path) -> pd.DataFrame:
     return _load_brighter(cache, "rus", "ru")
 
 
+def load_xed_ru(cache: Path) -> pd.DataFrame:
+    """XED Russian: human Russian subtitles whose labels were projected from the
+    annotated aligned English line (see projected above). No split."""
+    path = _download(f"{XED_RAW}/Projections/ru-projections.tsv", cache / "xed" / "ru-projections.tsv")
+    texts, labels = _read_xed(path)
+    return _frame({
+        "text": texts, "orig_label": [",".join(x) for x in labels],
+        "emotion": [_single({XED_MAP[x] for x in lab}) for lab in labels],
+    }, lang="ru", source="xed_ru", split="train", projected=True)
+
+
 # ---------------------------------------------------------------- Kazakh
 
 def load_kk_annotated(cache: Path, path: str | None = None) -> pd.DataFrame:
@@ -283,6 +426,11 @@ LOADERS = {
     "dailydialog": load_dailydialog,
     "carer": load_carer,
     "brighter_eng": load_brighter_eng,
+    "isear": load_isear,
+    "xed_en": load_xed_en,
+    "semeval18_ec": load_semeval18_ec,
+    "empathetic": load_empathetic,
+    "xed_ru": load_xed_ru,
     "iemocap": load_iemocap,
     "cedr": load_cedr,
     "brighter_rus": load_brighter_rus,
@@ -292,5 +440,7 @@ LOADERS = {
 # Sources that need a local file; key = config option holding the path.
 LOCAL_SOURCES = {"iemocap": "iemocap_csv", "kk_annotated": "kk_csv"}
 
-assert all(v in EMOTIONS for m in [GOEMOTIONS_TO_EKMAN, DAILYDIALOG_MAP, CARER_MAP]
+assert all(v is None or v in EMOTIONS
+           for m in [GOEMOTIONS_TO_EKMAN, DAILYDIALOG_MAP, CARER_MAP, ISEAR_MAP, XED_MAP,
+                     SEMEVAL18_EC_MAP, EMPATHETIC_MAP]
            for v in m.values())

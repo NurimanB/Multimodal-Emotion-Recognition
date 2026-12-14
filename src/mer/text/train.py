@@ -3,6 +3,15 @@
 Usage:
     python -m mer.text.train --config configs/text_xlmr_large.yaml
     python -m mer.text.train --config configs/smoke.yaml n_context=0 epochs=1
+    python -m mer.text.train --config configs/text_xlmr_large_pooled_balanced.yaml
+
+dataset=pooled trains on the pooled EN/RU/KK set from mer.data.build_text
+(by default the whole unbalanced train_full.parquet). With sampler=balanced
+each epoch draws samples_per_epoch rows so that the classes are about equally
+frequent inside each language (see mer.data.pooled). The checkpoint is still
+chosen on MELD dev and tested on MELD test, so scores stay comparable with the
+MELD-only runs; per-language and per-source scores on the pooled test set are
+added to results.json.
 
 Any key=value after the config path overrides the YAML value.
 """
@@ -18,7 +27,7 @@ import numpy as np
 import torch
 import yaml
 from sklearn.metrics import accuracy_score, f1_score
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, WeightedRandomSampler
 from transformers import (
     AutoModelForSequenceClassification,
     AutoTokenizer,
@@ -30,6 +39,7 @@ from transformers import (
 )
 
 from mer.data.meld import EMOTIONS, ID2LABEL, LABEL2ID, add_context, download_meld, load_split
+from mer.data.pooled import balanced_weights, drop_context_rows, expected_mix, load_pooled
 from mer.text.encoding import encode_example
 from mer.evaluation.artifacts import metrics as classification_metrics, runtime_info, save_split, write_json
 from transformers.trainer_utils import get_last_checkpoint
@@ -37,6 +47,18 @@ from transformers.trainer_utils import get_last_checkpoint
 DEFAULTS = {
     "model_name": "FacebookAI/xlm-roberta-large",
     "data_dir": "data/meld",
+    "dataset": "meld",  # "meld" or "pooled" (output of python -m mer.data.build_text)
+    "pooled_dir": "data/text_v2",
+    "pooled_file": "train_full.parquet",  # train.parquet = the fixed balanced cut
+    "train_sources": None,  # pooled only: list of sources to train on (None = all)
+    "include_weak": True,  # pooled only: keep CARER rows with hashtag labels
+    "include_projected": True,  # pooled only: keep XED ru rows with projected labels
+    "sampler": "none",  # "balanced": class-balanced sampling per language (pooled)
+    "samples_per_epoch": None,  # rows drawn per epoch with sampler=balanced (None = all rows)
+    "sampler_class_power": 1.0,  # 1 = classes equally frequent inside a language, 0 = natural
+    "sampler_language_power": 0.5,  # 0 = languages equally frequent, 1 = by their size
+    "weak_weight": 1.0,  # extra factor for CARER rows in the sampler (e.g. 0.5)
+    "eval_pooled_test": True,  # also score the pooled test set per language and source
     "output_dir": "outputs/run",  # results.json + config (small; can live on Drive)
     "checkpoint_dir": "checkpoints/run",  # large; keep on local Colab disk, not Drive
     "n_context": 3,  # previous turns given to the model
@@ -68,27 +90,36 @@ DEFAULTS = {
 
 class MeldTextDataset(Dataset):
     def __init__(self, df, tokenizer, max_length: int):
+        # Token ids are kept as small int32 arrays: the pooled set has ~0.5M rows.
         self.features = []
         for target, context, label in zip(df["target"], df["context"], df["label"]):
             # Target utterance first, context second; only the context is
             # truncated, from the left, so the nearest turns are kept.
             enc = encode_example(tokenizer, target, context, max_length)
-            enc["labels"] = int(label)
-            self.features.append(enc)
+            item = {k: np.asarray(v, dtype=np.int32) for k, v in enc.items()}
+            item["labels"] = int(label)
+            self.features.append(item)
 
     def __len__(self):
         return len(self.features)
 
     def __getitem__(self, idx):
-        return self.features[idx]
+        return {k: (v.tolist() if isinstance(v, np.ndarray) else v)
+                for k, v in self.features[idx].items()}
 
 
 class WeightedTrainer(Trainer):
-    def __init__(self, *args, class_weights=None, focal_gamma=0.0, **kwargs):
+    def __init__(self, *args, class_weights=None, focal_gamma=0.0, train_sampler=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.train_sampler = train_sampler
         self.class_weights = class_weights
         self.model_accepts_loss_kwargs = False  # mean loss per microbatch; Trainer handles accumulation
         self.focal_gamma = focal_gamma
+
+    def _get_train_sampler(self, *args, **kwargs):
+        if self.train_sampler is not None:
+            return self.train_sampler
+        return super()._get_train_sampler(*args, **kwargs)
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         labels = inputs.pop("labels")
@@ -135,6 +166,7 @@ def parse_config(defaults=DEFAULTS):
 def prepare(df, cfg, tokenizer, limit):
     df = add_context(df, cfg["n_context"], cfg["with_speaker"], sep=f" {tokenizer.sep_token} ",
                      n_future=cfg["n_future"])
+    df = drop_context_rows(df)
     if limit:
         df = df.sample(n=min(limit, len(df)), random_state=cfg["seed"])
     return df, MeldTextDataset(df, tokenizer, cfg["max_length"])
@@ -153,6 +185,25 @@ class StateExportCallback(TrainerCallback):
         self.on_log(args, state, control)
 
 
+def score_pooled_test(trainer, cfg, tokenizer) -> dict:
+    """Weighted/macro F1 on the pooled test set, per language and per source."""
+    df, ds = prepare(load_pooled(cfg["pooled_dir"], "test", include_weak=True), cfg, tokenizer,
+                     cfg["limit_eval"])
+    pred = np.argmax(trainer.predict(ds).predictions, axis=-1)
+    df = df.assign(pred=pred)
+    out = {}
+    for key in ["lang", "source"]:
+        out[key] = {
+            name: {"n": int(len(g)),
+                   "weighted_f1": round(float(f1_score(g["label"], g["pred"], average="weighted")), 4),
+                   "macro_f1": round(float(f1_score(g["label"], g["pred"], average="macro")), 4)}
+            for name, g in df.groupby(key)
+        }
+    for lang, r in out["lang"].items():
+        print(f"pooled test [{lang}] weighted F1 {r['weighted_f1']:.4f} (n={r['n']})")
+    return out
+
+
 def main():
     cfg = parse_config()
     random.seed(cfg["seed"])
@@ -165,10 +216,40 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(cfg["model_name"])
     tokenizer.truncation_side = "left"
 
-    train_df, train_ds = prepare(load_split(cfg["data_dir"], "train"), cfg, tokenizer, cfg["limit_train"])
+    if cfg["dataset"] == "pooled":
+        train_raw = load_pooled(cfg["pooled_dir"], "train", cfg["train_sources"], cfg["include_weak"],
+                                cfg["include_projected"], file=cfg["pooled_file"])
+    elif cfg["dataset"] == "meld":
+        train_raw = load_split(cfg["data_dir"], "train")
+    else:
+        raise ValueError(f"Unknown dataset: {cfg['dataset']}")
+    train_df, train_ds = prepare(train_raw, cfg, tokenizer, cfg["limit_train"])
+    # Model selection always on MELD dev, so runs stay comparable.
     dev_df, dev_ds = prepare(load_split(cfg["data_dir"], "dev"), cfg, tokenizer, cfg["limit_eval"])
     print(f"train={len(train_ds)} dev={len(dev_ds)}; test evaluation={cfg['evaluate_test']}")
+    if "source" in train_df:
+        print("Train rows per source:", train_df["source"].value_counts().to_dict())
     print("Example input:", tokenizer.decode(train_ds[0]["input_ids"]))
+
+    train_sampler, n_per_epoch = None, len(train_ds)
+    if cfg["sampler"] == "balanced":
+        if "lang" not in train_df:
+            train_df = train_df.assign(lang="en")
+        w = balanced_weights(train_df, cfg["sampler_class_power"], cfg["sampler_language_power"],
+                             cfg["weak_weight"])
+        n_per_epoch = int(cfg["samples_per_epoch"] or len(train_ds))
+        train_sampler = WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), n_per_epoch,
+                                              replacement=True,
+                                              generator=torch.Generator().manual_seed(cfg["seed"]))
+        mix = expected_mix(train_df, w)
+        print(f"Balanced sampler: {n_per_epoch} rows per epoch. Expected % per language/class:")
+        print(mix.to_string())
+        write_json(out / "sampler_mix.json", mix.to_dict(orient="index"))
+        if cfg["class_weights"]:
+            print("sampler=balanced already evens out the classes: loss class weights turned off")
+            cfg["class_weights"] = False
+    elif cfg["sampler"] != "none":
+        raise ValueError(f"Unknown sampler: {cfg['sampler']}")
 
     class_weights = None
     if cfg["class_weights"]:
@@ -182,7 +263,7 @@ def main():
     )
 
     # warmup in steps (TrainingArguments.warmup_ratio was removed in transformers 5)
-    steps_per_epoch = math.ceil(len(train_ds) / (cfg["batch_size"] * cfg["grad_accum"]))
+    steps_per_epoch = math.ceil(n_per_epoch / (cfg["batch_size"] * cfg["grad_accum"]))
     warmup_steps = int(cfg["warmup_ratio"] * steps_per_epoch * cfg["epochs"])
 
     use_cuda = torch.cuda.is_available()
@@ -223,6 +304,7 @@ def main():
                    StateExportCallback(out)],
         class_weights=class_weights,
         focal_gamma=cfg["focal_gamma"],
+        train_sampler=train_sampler,
     )
 
     (out / "training_args.json").write_text(args.to_json_string(), encoding="utf-8")
@@ -252,6 +334,8 @@ def main():
         score.update({k.replace("test_", ""): v for k, v in pred.metrics.items()})
         results[split] = score
         print(f"{split} weighted F1: {score['weighted_f1']:.4f}")
+    if cfg["dataset"] == "pooled" and cfg["evaluate_test"] and cfg["eval_pooled_test"]:
+        results["pooled_test"] = score_pooled_test(trainer, cfg, tokenizer)
     results["hardware"] = runtime_info(trainer.model)
     results["hardware"].update(training_batch_size=cfg["batch_size"],
                                gradient_accumulation_steps=cfg["grad_accum"], max_length=cfg["max_length"])
