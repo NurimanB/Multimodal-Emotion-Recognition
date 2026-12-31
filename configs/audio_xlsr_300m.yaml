@@ -1,0 +1,5 @@
+# Audio-only: frozen wav2vec2 XLS-R 300M, pretrained on 128 languages incl. Kazakh and Russian.
+# English-only encoders are usually a bit better on MELD; this one is the candidate for the KK/RU audio data.
+model_name: facebook/wav2vec2-xls-r-300m
+features_dir: data/meld_audio/features/xlsr_300m
+output_dir: outputs/audio_xlsr_300m

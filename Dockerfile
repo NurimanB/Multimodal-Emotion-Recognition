@@ -11,6 +11,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# ffmpeg decodes the audio track of the MELD video clips
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+
 # torch already comes with the base image, so pip only adds the rest
 COPY requirements.txt ./
 RUN pip install -r requirements.txt openpyxl peft bitsandbytes

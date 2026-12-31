@@ -1,0 +1,5 @@
+# Audio-only baseline: frozen WavLM-large (best SUPERB emotion encoder), layer mix + MLP head.
+# Feature extraction ~20-30 min on a T4 (once, cached), head training a few minutes.
+model_name: microsoft/wavlm-large
+features_dir: data/meld_audio/features/wavlm_large
+output_dir: outputs/audio_wavlm_large

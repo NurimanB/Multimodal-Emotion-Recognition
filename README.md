@@ -34,14 +34,34 @@ KBTU diploma project (6B06103 Mathematical and Computer Modeling): emotion recog
 
 Machine-translated and LLM-generated corpora are not used. IEMOCAP transcripts can be added from a local CSV (`iemocap_csv=...`) once the licence is signed.
 
+## Audio branch on MELD
+
+Frozen pretrained speech encoder + small trained head. Every hidden layer of the encoder is mean-pooled per utterance once and cached; the head learns a softmax-weighted sum of the layers (as in the SUPERB benchmark) followed by a 2-layer MLP, so a training run takes minutes and many seeds are cheap.
+
+```bash
+python -m mer.data.meld_audio --audio_dir data/meld_audio    # once: ~10 GB raw clips -> ~1.3 GB 16 kHz audio (needs ffmpeg)
+python -m mer.audio.train --config configs/smoke_audio.yaml  # pipeline check
+python -m mer.audio.train --config configs/audio_wavlm_large.yaml seed=1
+python scripts/fusion_eval.py --text outputs/<text runs> --audio outputs/<audio runs>
+```
+
+| config | encoder | notes |
+|---|---|---|
+| `audio_wavlm_large` | microsoft/wavlm-large | main audio baseline |
+| `audio_hubert_large` | facebook/hubert-large-ll60k | English |
+| `audio_xlsr_300m` | facebook/wav2vec2-xls-r-300m | 128 languages incl. Kazakh and Russian |
+
+Audio runs write the same files as text runs (`dev/test_probs.npy`, `_labels.npy`, `_ids.json`, rows in MELD CSV order). Clips missing from the raw archive get the train class prior and are counted under `missing_clips` in `results.json`. `scripts/fusion_eval.py` averages the text runs and the audio runs separately, mixes them as `(1 - w) log p_text + w log p_audio` and picks `w` and a neutral bias on dev only. On Colab use `notebooks/colab_audio_meld.ipynb`; the fusion plan is in `docs/audio_and_fusion.md`.
+
 ## Layout
 
 ```
 configs/            run settings (YAML), one file per experiment
 notebooks/          Colab notebook: clone, install, download data, train
 scripts/            data download and inspection
-src/mer/data/       dataset loading (meld.py)
+src/mer/data/       dataset loading (meld.py, meld_audio.py, pooled text set)
 src/mer/text/       text model training (train.py)
+src/mer/audio/      audio features and head training (features.py, train.py)
 tests/              unit tests (pytest)
 ```
 
@@ -80,6 +100,9 @@ $D pooled text_xlmr_large_pooled_balanced    # main run: whole pool, class-balan
 $D -e RUN=xlmr_s1 train text_xlmr_large seed=1 n_future=1 class_weight_power=0.5 focal_gamma=2
 $D -e RUN=qwen qwen text_qwen7b_qlora        # Qwen2.5-7B QLoRA
 $D ensemble xlmr_s1 qwen                     # average saved probabilities
+$D audio-prep                                # raw MELD clips -> ./data/meld_audio (16 kHz audio only)
+$D -e RUN=audio_wavlm_s1 audio audio_wavlm_large seed=1
+$D fusion xlmr_s1 qwen -- audio_wavlm_s1     # late fusion: text runs -- audio runs
 $D all                                       # prep + kk + data + pooled smoke + pooled main run
 ```
 

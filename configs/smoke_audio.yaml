@@ -1,0 +1,9 @@
+# Quick check of the audio pipeline (~3 min on a T4): wav2vec2-base, 500 train / 200 dev+test clips.
+# Scores are meaningless.
+model_name: facebook/wav2vec2-base
+features_dir: data/meld_audio/features/smoke
+output_dir: outputs/smoke_audio
+limit_train: 500
+limit_eval: 200
+epochs: 3
+early_stopping_patience: 2

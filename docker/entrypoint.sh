@@ -19,6 +19,10 @@ Usage: mer <command> [args]
   train <config> [key=value ...]   MELD encoder run, e.g. mer train text_xlmr_large seed=1 n_future=1
   qwen  <config> [key=value ...]   Qwen QLoRA run (mer.text.train_llm), e.g. mer qwen text_qwen7b_qlora
   ensemble <run> [<run> ...]       average the saved probabilities of runs in \$MER_OUT_DIR
+  audio-prep [args]                download the raw MELD clips (~10 GB) and keep 16 kHz audio
+                                   in \$MER_DATA_DIR/meld_audio (~1.3 GB)
+  audio <config> [key=value ...]   audio run (mer.audio.train), e.g. mer audio audio_wavlm_large seed=1
+  fusion <text runs> -- <audio runs>  late fusion of text and audio runs in \$MER_OUT_DIR
   all                              prep + kk + data + smoke_pooled + pooled main run
   shell                            open a bash shell
 
@@ -52,6 +56,16 @@ run_llm() {  # train_llm has no pooled_dir option
     local name="${RUN:-$(basename "$cfg" .yaml)}"
     python -m mer.text.train_llm --config "$cfg" \
         data_dir="$DATA/meld" output_dir="$OUT/$name" checkpoint_dir="$OUT/checkpoints/$name" "$@"
+}
+
+run_audio() {  # features are cached per encoder in $DATA/meld_audio/features/<config name>
+    local cfg
+    cfg="$(config_path "${1:-}")"
+    shift
+    local name="${RUN:-$(basename "$cfg" .yaml)}"
+    python -m mer.audio.train --config "$cfg" \
+        data_dir="$DATA/meld" audio_dir="$DATA/meld_audio" \
+        features_dir="$DATA/meld_audio/features/$(basename "$cfg" .yaml | sed s/^audio_//)" output_dir="$OUT/$name" "$@"
 }
 
 kk_labels() {
@@ -94,6 +108,19 @@ case "$cmd" in
         runs=()
         for r in "$@"; do runs+=("$OUT/$r"); done
         python scripts/ensemble_eval.py "${runs[@]}"
+        ;;
+    audio-prep)
+        python scripts/download_meld.py --data_dir "$DATA/meld"
+        python -m mer.data.meld_audio --audio_dir "$DATA/meld_audio" --work_dir "$DATA/meld_raw" "$@"
+        ;;
+    audio)    run_audio "$@" ;;
+    fusion)
+        text=() audio=() side=text
+        for r in "$@"; do
+            if [ "$r" = "--" ]; then side=audio; continue; fi
+            if [ $side = text ]; then text+=("$OUT/$r"); else audio+=("$OUT/$r"); fi
+        done
+        python scripts/fusion_eval.py --text "${text[@]}" --audio "${audio[@]}"
         ;;
     all)
         python scripts/download_meld.py --data_dir "$DATA/meld"

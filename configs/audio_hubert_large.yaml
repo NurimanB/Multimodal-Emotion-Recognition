@@ -1,0 +1,4 @@
+# Audio-only: frozen HuBERT-large (LibriLight 60k h), layer mix + MLP head.
+model_name: facebook/hubert-large-ll60k
+features_dir: data/meld_audio/features/hubert_large
+output_dir: outputs/audio_hubert_large
