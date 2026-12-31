@@ -51,6 +51,7 @@ DEFAULTS = {
     "pooled_dir": "data/text_v2",
     "pooled_file": "train_full.parquet",  # train.parquet = the fixed balanced cut
     "train_sources": None,  # pooled only: list of sources to train on (None = all)
+    "exclude_sources": None,  # pooled only: sources to leave out, e.g. [kk_annotated] for Kazakh zero-shot
     "include_weak": True,  # pooled only: keep CARER rows with hashtag labels
     "include_projected": True,  # pooled only: keep XED ru rows with projected labels
     "sampler": "none",  # "balanced": class-balanced sampling per language (pooled)
@@ -218,7 +219,8 @@ def main():
 
     if cfg["dataset"] == "pooled":
         train_raw = load_pooled(cfg["pooled_dir"], "train", cfg["train_sources"], cfg["include_weak"],
-                                cfg["include_projected"], file=cfg["pooled_file"])
+                                cfg["include_projected"], file=cfg["pooled_file"],
+                                exclude_sources=cfg["exclude_sources"])
     elif cfg["dataset"] == "meld":
         train_raw = load_split(cfg["data_dir"], "train")
     else:

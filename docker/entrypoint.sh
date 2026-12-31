@@ -19,6 +19,8 @@ Usage: mer <command> [args]
   train <config> [key=value ...]   MELD encoder run, e.g. mer train text_xlmr_large seed=1 n_future=1
   qwen  <config> [key=value ...]   Qwen QLoRA run (mer.text.train_llm), e.g. mer qwen text_qwen7b_qlora
   ensemble <run> [<run> ...]       average the saved probabilities of runs in \$MER_OUT_DIR
+  kkeval --model NAME=<run> ...    Kazakh vs EN/RU scores of saved checkpoints (docs/kk_evaluation.md);
+                                   reads \$MER_DATA_DIR/own/kk_form_labeled.csv and kk_labeled.csv
   all                              prep + kk + data + smoke_pooled + pooled main run
   shell                            open a bash shell
 
@@ -65,6 +67,19 @@ kk_labels() {
     python -m mer.data.kk_from_sheet --sheet "$sheet" --out "$DATA/own/kk_labeled.csv" "${meta[@]}" "$@"
 }
 
+kk_eval() {
+    local files=()
+    for f in "$DATA/own/kk_form_labeled.csv" "$DATA/own/kk_labeled.csv"; do
+        [ -f "$f" ] && files+=("$f")
+    done
+    if [ ${#files[@]} -eq 0 ]; then
+        echo "no Kazakh files in $DATA/own (kk_form_labeled.csv, kk_labeled.csv)" >&2
+        exit 1
+    fi
+    python -m mer.evaluation.kk_eval --kk "${files[@]}" --pooled_dir "$DATA/text_v2" \
+        --out "$OUT/kk_eval" "$@"
+}
+
 build_data() {
     local args=(--config configs/data_text_v2.yaml cache_dir="$DATA/raw" out_dir="$DATA/text_v2")
     if [ -f "$DATA/own/kk_labeled.csv" ]; then
@@ -90,6 +105,7 @@ case "$cmd" in
     pooled)   run_training mer.text.train "$@" dataset=pooled ;;
     train)    run_training mer.text.train "$@" ;;
     qwen)     run_llm "$@" ;;
+    kkeval)   kk_eval "$@" ;;
     ensemble)
         runs=()
         for r in "$@"; do runs+=("$OUT/$r"); done

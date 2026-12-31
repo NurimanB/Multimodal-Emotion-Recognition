@@ -1,0 +1,27 @@
+# Kazakh zero-shot model: same as text_xlmr_large_pooled_balanced.yaml, but the
+# Kazakh rows (kk_annotated) are left out of training, so the model has seen
+# only English and Russian. Scored on our Kazakh texts with
+#   python -m mer.evaluation.kk_eval --kk <kk csv files> \
+#       --model xlmr_pooled_nokk=outputs/text_xlmr_large_pooled_nokk --pooled_dir data/text_v2
+# save_model is on because kk_eval needs the checkpoint (~2 GB).
+model_name: FacebookAI/xlm-roberta-large
+dataset: pooled
+pooled_dir: data/text_v2
+pooled_file: train_full.parquet
+exclude_sources: [kk_annotated]
+sampler: balanced
+samples_per_epoch: 120000
+sampler_class_power: 1.0
+sampler_language_power: 0.5
+weak_weight: 0.5
+class_weights: false
+output_dir: outputs/text_xlmr_large_pooled_nokk
+checkpoint_dir: checkpoints/text_xlmr_large_pooled_nokk
+save_model: true
+n_context: 3
+max_length: 256
+epochs: 4
+lr: 1.0e-5
+batch_size: 16
+grad_accum: 1
+early_stopping_patience: 2

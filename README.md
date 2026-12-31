@@ -34,6 +34,10 @@ KBTU diploma project (6B06103 Mathematical and Computer Modeling): emotion recog
 
 Machine-translated and LLM-generated corpora are not used. IEMOCAP transcripts can be added from a local CSV (`iemocap_csv=...`) once the licence is signed.
 
+## Kazakh evaluation
+
+`python -m mer.evaluation.kk_eval --kk <kazakh csv files> --model NAME=<run folder> ... --pooled_dir data/text_v2` scores saved checkpoints on our Kazakh texts (Google Form and hand-labelled reviews) next to their English and Russian pooled-test scores, with respondent-level bootstrap intervals. `configs/text_xlmr_large_pooled_nokk.yaml` trains the English + Russian model for the zero-shot comparison. Details: `docs/kk_evaluation.md`.
+
 ## Layout
 
 ```
@@ -80,6 +84,7 @@ $D pooled text_xlmr_large_pooled_balanced    # main run: whole pool, class-balan
 $D -e RUN=xlmr_s1 train text_xlmr_large seed=1 n_future=1 class_weight_power=0.5 focal_gamma=2
 $D -e RUN=qwen qwen text_qwen7b_qlora        # Qwen2.5-7B QLoRA
 $D ensemble xlmr_s1 qwen                     # average saved probabilities
+$D kkeval --model xlmr_nokk=/outputs/text_xlmr_large_pooled_nokk   # Kazakh vs EN/RU scores
 $D all                                       # prep + kk + data + pooled smoke + pooled main run
 ```
 

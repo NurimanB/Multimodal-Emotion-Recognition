@@ -30,15 +30,19 @@ MELD_COLUMNS = ["dialogue_id", "utterance_id", "speaker", "utterance", "emotion"
 
 def load_pooled(pooled_dir: str | Path, split: str = "train", sources: list[str] | None = None,
                 include_weak: bool = True, include_projected: bool = True,
-                file: str | None = None) -> pd.DataFrame:
+                file: str | None = None, exclude_sources: list[str] | None = None) -> pd.DataFrame:
     """file: parquet file name inside pooled_dir (default <split>.parquet; use
-    train_full.parquet for the whole unbalanced pool)."""
+    train_full.parquet for the whole unbalanced pool). exclude_sources: drop
+    these sources (names that are not in the file are ignored), e.g.
+    ["kk_annotated"] for a model that has never seen Kazakh."""
     df = pd.read_parquet(Path(pooled_dir) / (file or f"{split}.parquet"))
     if sources:
         unknown = set(sources) - set(df["source"].unique())
         if unknown:
             raise ValueError(f"Sources not in {file or split}: {sorted(unknown)}")
         df = df[df["source"].isin(sources)]
+    if exclude_sources:
+        df = df[~df["source"].isin(exclude_sources)]
     if not include_weak:
         df = df[~df["weak"]]
     if not include_projected and "projected" in df:
